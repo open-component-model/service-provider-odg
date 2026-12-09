@@ -84,6 +84,11 @@ const (
 	// objects created by other service providers in the same tenant namespace.
 	managedByLabel      = "app.kubernetes.io/managed-by"
 	managedByLabelValue = "service-provider-odg"
+
+	// progressCheckInterval is how long to wait before checking the managed resources again while they are not ready.
+	// Status changes of the managed resources don't trigger a reconcile. The runtime's own requeue is
+	// ProviderConfig.PollInterval() today and becomes ~30m with openmcp-project/opencontrolplane-runtime#90.
+	progressCheckInterval = 10 * time.Second
 )
 
 // CreateOrUpdate is called on every add or update event
@@ -126,15 +131,36 @@ func (r *ODGReconciler) CreateOrUpdate(ctx context.Context, svcobj *apiv1alpha1.
 	l.Info("Done reconciling ODG resource", "odgName", svcobj.Name)
 
 	svcobj.Status.Resources = resources
+	return readinessResult(svcobj, allReady, resources, domainSuffix), nil
+}
 
-	if allReady {
+// readinessResult sets the status of the ODG object from its managed resources and returns when to
+// check them again.
+func readinessResult(svcobj *apiv1alpha1.ODG, allReady bool, resources []apiv1alpha1.ManagedResource, domainSuffix string) ctrl.Result {
+	switch {
+	case allReady:
 		svcobj.Status.DeliveryServiceURL = "https://delivery-service" + domainSuffix
 		svcobj.Status.DeliveryDashboardURL = "https://delivery-dashboard" + domainSuffix
 		serviceprovider.StatusReady(svcobj)
-	} else {
+		return ctrl.Result{}
+	case anyResourceFailed(resources):
+		// Flux has stopped retrying, so polling won't change anything. A spec change of the ODG object
+		// triggers a reconcile; otherwise the runtime's default requeue checks again.
+		serviceprovider.StatusProgressing(svcobj, "Stalled", "Managed resources are stalled and need a change to recover")
+		return ctrl.Result{}
+	default:
 		serviceprovider.StatusProgressing(svcobj, "Reconciling", "Waiting for managed resources to become ready")
+		return ctrl.Result{RequeueAfter: progressCheckInterval}
 	}
-	return ctrl.Result{}, nil
+}
+
+func anyResourceFailed(resources []apiv1alpha1.ManagedResource) bool {
+	for _, res := range resources {
+		if res.Phase == apiv1alpha1.Failed {
+			return true
+		}
+	}
+	return false
 }
 
 // workloadShootDomainSuffix fetches the workload Cluster resource on the platform cluster and
@@ -253,8 +279,8 @@ func (r *ODGReconciler) reconcileChart(ctx context.Context, svcobj *apiv1alpha1.
 		return nil, fmt.Errorf("failed to reconcile HelmRelease: %w", err)
 	}
 
-	ociPhase, ociMsg := resourceStatus(ociRepo.Status.Conditions)
-	hrPhase, hrMsg := resourceStatus(helmRel.Status.Conditions)
+	ociPhase, ociMsg := resourceStatus(ociRepo.Generation, ociRepo.Status.Conditions)
+	hrPhase, hrMsg := resourceStatus(helmRel.Generation, helmRel.Status.Conditions)
 
 	return []apiv1alpha1.ManagedResource{
 		{
@@ -623,17 +649,26 @@ func (r *ODGReconciler) getWorkloadFluxConfig(ctx context.Context, namespace, ob
 	}, nil
 }
 
-// resourceStatus maps a Flux resource's Ready condition to an InstancePhase.
-// Returns Ready with an empty message when ready, otherwise Progressing with
-// the Ready condition's message (or empty if the condition is absent).
-func resourceStatus(conditions []metav1.Condition) (apiv1alpha1.InstancePhase, string) {
-	if apimeta.IsStatusConditionTrue(conditions, meta.ReadyCondition) {
+// resourceStatus maps a Flux resource's conditions to an InstancePhase.
+// Flux stamps the generation it reconciled on each condition. Until the Ready condition carries the
+// current generation, it belongs to an older spec, so the resource is Progressing. Otherwise it returns
+// Ready with an empty message when ready, Failed with the Stalled condition's message when Flux has
+// stopped retrying, and Progressing with the Ready condition's message in all other cases.
+func resourceStatus(generation int64, conditions []metav1.Condition) (apiv1alpha1.InstancePhase, string) {
+	ready := apimeta.FindStatusCondition(conditions, meta.ReadyCondition)
+	if ready == nil {
+		return apiv1alpha1.Progressing, ""
+	}
+	if ready.ObservedGeneration != generation {
+		return apiv1alpha1.Progressing, "Waiting for Flux to reconcile the latest changes"
+	}
+	if ready.Status == metav1.ConditionTrue {
 		return apiv1alpha1.Ready, ""
 	}
-	if cond := apimeta.FindStatusCondition(conditions, meta.ReadyCondition); cond != nil {
-		return apiv1alpha1.Progressing, cond.Message
+	if stalled := apimeta.FindStatusCondition(conditions, meta.StalledCondition); stalled != nil && stalled.Status == metav1.ConditionTrue {
+		return apiv1alpha1.Failed, stalled.Message
 	}
-	return apiv1alpha1.Progressing, ""
+	return apiv1alpha1.Progressing, ready.Message
 }
 
 func stringPtr(s string) *string {
