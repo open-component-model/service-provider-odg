@@ -143,20 +143,30 @@ func readinessResult(svcobj *apiv1alpha1.ODG, allReady bool, resources []apiv1al
 		svcobj.Status.DeliveryDashboardURL = "https://delivery-dashboard" + domainSuffix
 		serviceprovider.StatusReady(svcobj)
 		return ctrl.Result{}
-	case anyResourceFailed(resources):
+	case anyResource(resources, func(res apiv1alpha1.ManagedResource) bool {
+		return res.Kind == ociRepositoryKind && res.Phase == apiv1alpha1.Failed
+	}):
+		// Each HelmRelease installs from its OCIRepository, so the dependency runs source -> release.
+		// A stalled source can't be cleared from downstream: a HelmRelease that is still progressing is
+		// only waiting on a dead source. Report the stall instead of polling it forever as Progressing.
+		serviceprovider.StatusProgressing(svcobj, "Stalled", "Managed resources are stalled and need a change to recover")
+		return ctrl.Result{}
+	case anyResource(resources, func(res apiv1alpha1.ManagedResource) bool { return res.Phase == apiv1alpha1.Progressing }):
+		// A resource that is still progressing can clear another one's failure, e.g. a new chart
+		// version from the OCIRepository makes helm-controller retry a stalled HelmRelease.
+		serviceprovider.StatusProgressing(svcobj, "Reconciling", "Waiting for managed resources to become ready")
+		return ctrl.Result{RequeueAfter: progressCheckInterval}
+	default:
 		// Flux has stopped retrying, so polling won't change anything. A spec change of the ODG object
 		// triggers a reconcile; otherwise the runtime's default requeue checks again.
 		serviceprovider.StatusProgressing(svcobj, "Stalled", "Managed resources are stalled and need a change to recover")
 		return ctrl.Result{}
-	default:
-		serviceprovider.StatusProgressing(svcobj, "Reconciling", "Waiting for managed resources to become ready")
-		return ctrl.Result{RequeueAfter: progressCheckInterval}
 	}
 }
 
-func anyResourceFailed(resources []apiv1alpha1.ManagedResource) bool {
+func anyResource(resources []apiv1alpha1.ManagedResource, match func(apiv1alpha1.ManagedResource) bool) bool {
 	for _, res := range resources {
-		if res.Phase == apiv1alpha1.Failed {
+		if match(res) {
 			return true
 		}
 	}
@@ -280,7 +290,7 @@ func (r *ODGReconciler) reconcileChart(ctx context.Context, svcobj *apiv1alpha1.
 	}
 
 	ociPhase, ociMsg := resourceStatus(ociRepo.Generation, ociRepo.Status.Conditions)
-	hrPhase, hrMsg := resourceStatus(helmRel.Generation, helmRel.Status.Conditions)
+	hrPhase, hrMsg := helmReleaseStatus(helmRel, ociRepo)
 
 	return []apiv1alpha1.ManagedResource{
 		{
@@ -669,6 +679,34 @@ func resourceStatus(generation int64, conditions []metav1.Condition) (apiv1alpha
 		return apiv1alpha1.Failed, stalled.Message
 	}
 	return apiv1alpha1.Progressing, ready.Message
+}
+
+// helmReleaseStatus is resourceStatus for a chart's HelmRelease. The chart version is set on the
+// OCIRepository, so a version change doesn't change the HelmRelease's generation, and its Ready or Stalled
+// condition can still belong to the previous chart. helm-controller records the digest of the artifact it
+// last attempted; until that matches the OCIRepository's current artifact, the HelmRelease is Progressing.
+func helmReleaseStatus(hr *helmv2.HelmRelease, ociRepo *sourcev1.OCIRepository) (apiv1alpha1.InstancePhase, string) {
+	phase, msg := resourceStatus(hr.Generation, hr.Status.Conditions)
+	if phase == apiv1alpha1.Progressing {
+		return phase, msg
+	}
+	// phase is Ready or Failed, both referring to the chart helm-controller last attempted. If that
+	// isn't the OCIRepository's current artifact, the verdict belongs to an older chart the HelmRelease
+	// hasn't caught up to yet, so it is still progressing. With no current artifact there is nothing to
+	// catch up to, so keep the HelmRelease's own verdict rather than masking a failure as progress.
+	if ociRepo.Status.Artifact != nil && hr.Status.LastAttemptedRevisionDigest != artifactDigest(ociRepo.Status.Artifact.Revision) {
+		return apiv1alpha1.Progressing, "Waiting for Flux to apply the current chart"
+	}
+	return phase, msg
+}
+
+// artifactDigest returns the digest part of an OCIRepository artifact revision, which is either
+// "<tag>@<digest>" or "<digest>". helm-controller stores the same value as lastAttemptedRevisionDigest.
+func artifactDigest(revision string) string {
+	if _, digest, found := strings.Cut(revision, "@"); found {
+		return digest
+	}
+	return revision
 }
 
 func stringPtr(s string) *string {
