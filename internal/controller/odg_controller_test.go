@@ -5,8 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	"github.com/fluxcd/pkg/apis/meta"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	"github.com/openmcp-project/opencontrolplane-runtime/pkg/serviceprovider"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv1alpha1 "github.com/open-component-model/service-provider-odg/api/v1alpha1"
 )
@@ -523,5 +531,231 @@ func TestExcludeChartByName(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestResourceStatus(t *testing.T) {
+	tests := []struct {
+		name       string
+		generation int64
+		conditions []metav1.Condition
+		wantPhase  apiv1alpha1.InstancePhase
+		wantMsg    string
+	}{
+		{
+			name:      "no conditions",
+			wantPhase: apiv1alpha1.Progressing,
+		},
+		{
+			name:       "ready",
+			conditions: []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue}},
+			wantPhase:  apiv1alpha1.Ready,
+		},
+		{
+			name:       "not ready carries message",
+			conditions: []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Message: "install failed"}},
+			wantPhase:  apiv1alpha1.Progressing,
+			wantMsg:    "install failed",
+		},
+		{
+			name: "stalled carries stalled message",
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Message: "install failed"},
+				{Type: meta.StalledCondition, Status: metav1.ConditionTrue, Message: "install retries exhausted"},
+			},
+			wantPhase: apiv1alpha1.Failed,
+			wantMsg:   "install retries exhausted",
+		},
+		{
+			name:       "ready of an older generation",
+			generation: 2,
+			conditions: []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+			wantPhase:  apiv1alpha1.Progressing,
+			wantMsg:    "Waiting for Flux to reconcile the latest changes",
+		},
+		{
+			name:       "stalled of an older generation",
+			generation: 2,
+			conditions: []metav1.Condition{
+				{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, ObservedGeneration: 1},
+				{Type: meta.StalledCondition, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+			},
+			wantPhase: apiv1alpha1.Progressing,
+			wantMsg:   "Waiting for Flux to reconcile the latest changes",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			phase, msg := resourceStatus(tc.generation, tc.conditions)
+			if phase != tc.wantPhase {
+				t.Errorf("phase: got %q, want %q", phase, tc.wantPhase)
+			}
+			if msg != tc.wantMsg {
+				t.Errorf("message: got %q, want %q", msg, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestReadinessResult(t *testing.T) {
+	tests := []struct {
+		name             string
+		allReady         bool
+		resources        []apiv1alpha1.ManagedResource
+		wantRequeueAfter time.Duration
+		wantPhase        string
+		wantReason       string
+		wantURLs         bool
+	}{
+		{
+			name:      "all ready",
+			allReady:  true,
+			resources: []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Ready}},
+			wantPhase: serviceprovider.StatusPhaseReady,
+			wantURLs:  true,
+		},
+		{
+			name:             "one progressing",
+			resources:        []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Progressing}},
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantReason:       "Reconciling",
+		},
+		{
+			name:       "one stalled",
+			resources:  []apiv1alpha1.ManagedResource{{Phase: apiv1alpha1.Ready}, {Phase: apiv1alpha1.Failed}},
+			wantPhase:  serviceprovider.StatusPhaseProgressing,
+			wantReason: "Stalled",
+		},
+		{
+			name: "stalled HelmRelease while the OCIRepository is progressing",
+			resources: []apiv1alpha1.ManagedResource{
+				managedResource(ociRepositoryKind, apiv1alpha1.Progressing),
+				managedResource(helmReleaseKind, apiv1alpha1.Failed),
+			},
+			wantRequeueAfter: progressCheckInterval,
+			wantPhase:        serviceprovider.StatusPhaseProgressing,
+			wantReason:       "Reconciling",
+		},
+		{
+			name: "stalled OCIRepository while the HelmRelease is progressing",
+			resources: []apiv1alpha1.ManagedResource{
+				managedResource(ociRepositoryKind, apiv1alpha1.Failed),
+				managedResource(helmReleaseKind, apiv1alpha1.Progressing),
+			},
+			wantPhase:  serviceprovider.StatusPhaseProgressing,
+			wantReason: "Stalled",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := &apiv1alpha1.ODG{}
+			res := readinessResult(obj, tc.allReady, tc.resources, ".example.com")
+			if res.RequeueAfter != tc.wantRequeueAfter {
+				t.Errorf("RequeueAfter: got %v, want %v", res.RequeueAfter, tc.wantRequeueAfter)
+			}
+			if obj.Status.Phase != tc.wantPhase {
+				t.Errorf("phase: got %q, want %q", obj.Status.Phase, tc.wantPhase)
+			}
+			if tc.wantReason != "" {
+				cond := apimeta.FindStatusCondition(obj.Status.Conditions, serviceprovider.ServiceProviderConditionReady)
+				if cond == nil || cond.Reason != tc.wantReason {
+					t.Errorf("Ready condition reason: got %+v, want %q", cond, tc.wantReason)
+				}
+			}
+			if gotURLs := obj.Status.DeliveryServiceURL != ""; gotURLs != tc.wantURLs {
+				t.Errorf("delivery service URL set: got %v, want %v", gotURLs, tc.wantURLs)
+			}
+		})
+	}
+}
+
+func managedResource(kind string, phase apiv1alpha1.InstancePhase) apiv1alpha1.ManagedResource {
+	return apiv1alpha1.ManagedResource{TypedObjectReference: corev1.TypedObjectReference{Kind: kind}, Phase: phase}
+}
+
+func TestHelmReleaseStatus(t *testing.T) {
+	const (
+		currentRevision = "0.2.0@sha256:current"
+		currentDigest   = "sha256:current"
+		previousDigest  = "sha256:previous"
+	)
+	readyConditions := []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue}}
+	stalledConditions := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse},
+		{Type: meta.StalledCondition, Status: metav1.ConditionTrue, Message: "upgrade retries exhausted"},
+	}
+	tests := []struct {
+		name        string
+		conditions  []metav1.Condition
+		hrDigest    string
+		ociRevision string
+		wantPhase   apiv1alpha1.InstancePhase
+		wantMsg     string
+	}{
+		{
+			name:        "ready for the current chart",
+			conditions:  readyConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			wantPhase:   apiv1alpha1.Ready,
+		},
+		{
+			name:        "ready for the previous chart",
+			conditions:  readyConditions,
+			hrDigest:    previousDigest,
+			ociRevision: currentRevision,
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "Waiting for Flux to apply the current chart",
+		},
+		{
+			name:        "stalled on the current chart",
+			conditions:  stalledConditions,
+			hrDigest:    currentDigest,
+			ociRevision: currentRevision,
+			wantPhase:   apiv1alpha1.Failed,
+			wantMsg:     "upgrade retries exhausted",
+		},
+		{
+			name:        "stalled on the previous chart",
+			conditions:  stalledConditions,
+			hrDigest:    previousDigest,
+			ociRevision: currentRevision,
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "Waiting for Flux to apply the current chart",
+		},
+		{
+			name:       "no artifact keeps the HelmRelease verdict",
+			conditions: stalledConditions,
+			wantPhase:  apiv1alpha1.Failed,
+			wantMsg:    "upgrade retries exhausted",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			hr := &helmv2.HelmRelease{Status: helmv2.HelmReleaseStatus{Conditions: tc.conditions, LastAttemptedRevisionDigest: tc.hrDigest}}
+			ociRepo := &sourcev1.OCIRepository{}
+			if tc.ociRevision != "" {
+				ociRepo.Status.Artifact = &meta.Artifact{Revision: tc.ociRevision}
+			}
+			phase, msg := helmReleaseStatus(hr, ociRepo)
+			if phase != tc.wantPhase {
+				t.Errorf("phase: got %q, want %q", phase, tc.wantPhase)
+			}
+			if msg != tc.wantMsg {
+				t.Errorf("message: got %q, want %q", msg, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestArtifactDigest(t *testing.T) {
+	for revision, want := range map[string]string{
+		"0.2.0@sha256:abc": "sha256:abc",
+		"sha256:abc":       "sha256:abc",
+	} {
+		if got := artifactDigest(revision); got != want {
+			t.Errorf("artifactDigest(%q): got %q, want %q", revision, got, want)
+		}
 	}
 }
