@@ -679,10 +679,16 @@ func TestHelmReleaseStatus(t *testing.T) {
 		currentRevision = "0.2.0@sha256:current"
 		currentDigest   = "sha256:current"
 		previousDigest  = "sha256:previous"
+		latestCurrent   = "latest@sha256:current"
+		latestPrevious  = "latest@sha256:previous"
 	)
 	readyConditions := []metav1.Condition{{Type: meta.ReadyCondition, Status: metav1.ConditionTrue}}
 	stalledConditions := []metav1.Condition{
 		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse},
+		{Type: meta.StalledCondition, Status: metav1.ConditionTrue, Message: "upgrade retries exhausted"},
+	}
+	stalledWithReadyMessage := []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Message: "boom"},
 		{Type: meta.StalledCondition, Status: metav1.ConditionTrue, Message: "upgrade retries exhausted"},
 	}
 	tests := []struct {
@@ -725,6 +731,37 @@ func TestHelmReleaseStatus(t *testing.T) {
 			wantMsg:     "Waiting for Flux to apply the current chart",
 		},
 		{
+			name:        "stalled on the previous chart keeps Flux's Ready message",
+			conditions:  stalledWithReadyMessage,
+			hrDigest:    previousDigest,
+			ociRevision: currentRevision,
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "Waiting for Flux to apply the current chart: boom",
+		},
+		{
+			name:        "ready for the current chart with a non-semver tag",
+			conditions:  readyConditions,
+			hrDigest:    latestCurrent,
+			ociRevision: latestCurrent,
+			wantPhase:   apiv1alpha1.Ready,
+		},
+		{
+			name:        "ready for the previous chart with a non-semver tag",
+			conditions:  readyConditions,
+			hrDigest:    latestPrevious,
+			ociRevision: latestCurrent,
+			wantPhase:   apiv1alpha1.Progressing,
+			wantMsg:     "Waiting for Flux to apply the current chart",
+		},
+		{
+			name:        "stalled before any attempt",
+			conditions:  stalledWithReadyMessage,
+			hrDigest:    "",
+			ociRevision: currentRevision,
+			wantPhase:   apiv1alpha1.Failed,
+			wantMsg:     "upgrade retries exhausted",
+		},
+		{
 			name:       "no artifact keeps the HelmRelease verdict",
 			conditions: stalledConditions,
 			wantPhase:  apiv1alpha1.Failed,
@@ -756,6 +793,24 @@ func TestArtifactDigest(t *testing.T) {
 	} {
 		if got := artifactDigest(revision); got != want {
 			t.Errorf("artifactDigest(%q): got %q, want %q", revision, got, want)
+		}
+	}
+}
+
+func TestAttemptedArtifact(t *testing.T) {
+	tests := []struct {
+		lastAttempted, revision string
+		want                    bool
+	}{
+		{"sha256:a", "3.0.0@sha256:a", true},
+		{"latest@sha256:a", "latest@sha256:a", true},
+		{"sha256:a", "sha256:a", true},
+		{"sha256:b", "latest@sha256:a", false},
+		{"sha256:b", "3.0.0@sha256:a", false},
+	}
+	for _, tc := range tests {
+		if got := attemptedArtifact(tc.lastAttempted, tc.revision); got != tc.want {
+			t.Errorf("attemptedArtifact(%q, %q): got %v, want %v", tc.lastAttempted, tc.revision, got, tc.want)
 		}
 	}
 }
