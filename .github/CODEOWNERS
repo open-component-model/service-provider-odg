@@ -1,0 +1,6 @@
+# Default owners for everything in the repository: the Maintainers team is
+# requested for review on every pull request.
+*                     @open-component-model/maintainers
+
+# Changes to the code owners need a review by an admin.
+/.github/CODEOWNERS   @open-component-model/admins
