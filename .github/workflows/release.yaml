@@ -12,7 +12,6 @@ permissions:
 jobs:
   release_tag:
     uses: openmcp-project/build/.github/workflows/release.lib.yaml@29f21b1f38bf9a8e37e00fcebce30660e9eb1b93 # main
-    secrets: inherit
     with:
       app_id: ${{ vars.ODG_BOT_APP_ID }}
       github-environment: automation
