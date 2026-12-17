@@ -28,17 +28,11 @@
   'git-submodules': {
     enabled: true,
   },
-  // Replaces the corresponding list in the central config (open-component-
-  // model/.github) — arrays don't merge, so the central bot entries must be
-  // repeated here. github-actions[bot] is needed because the
-  // renovate-generate workflow (openmcp-project/build) commits generated
-  // content onto renovate/* branches under that identity; without it
-  // renovate would treat its own branches as externally edited and abandon
-  // them.
+  // Renovate runs as odg-bot-renovate (.github/workflows/renovate.yml), as in
+  // the other ODG repositories.
+  gitAuthor: 'odg-bot-renovate[bot] <363089063+odg-bot-renovate[bot]@users.noreply.github.com>',
   gitIgnoredAuthors: [
-    'github-actions[bot]@users.noreply.github.com',
-    '319464553+odgbot[bot]@users.noreply.github.com',
-    '125909804+ocmbot[bot]@users.noreply.github.com',
+    '363089063+odg-bot-renovate[bot]@users.noreply.github.com',
   ],
   postUpdateOptions: ['gomodTidy'],
   packageRules: [
