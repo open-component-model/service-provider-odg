@@ -6,11 +6,94 @@ on:
       - v*
 
 permissions:
-  packages: write
+  contents: read
+  packages: write # push images, Helm charts and the OCM component to GHCR
+  id-token: write # sign images, SBOMs and the OCM component keyless with the workflow identity
 
 jobs:
-  release_publish:
-    uses: openmcp-project/build/.github/workflows/publish.lib.yaml@29f21b1f38bf9a8e37e00fcebce30660e9eb1b93 # main
-    with:
-      app_id: ${{ vars.ODG_BOT_APP_ID }}
-      github-environment: automation
+  release_tag:
+    name: Release version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-tags: true
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: 3.x
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read and validate VERSION
+        id: version
+        run: |
+          VERSION=$(task version)
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev(-[0-9a-f]*)?)?$ ]]; then
+            echo "Invalid version format: $VERSION"
+            exit 1
+          fi
+          echo "New version: $VERSION"
+          echo "version=$VERSION" >> $GITHUB_ENV
+
+      - name: Skip release if version is a dev version
+        if: contains(env.version, '-dev')
+        run: |
+          echo "Skipping development version release: ${version}"
+          echo "SKIP=true" >> $GITHUB_ENV
+          exit 0
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Context for Buildx
+        id: buildx-context
+        run: |
+          docker context create builders
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        timeout-minutes: 5
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: latest
+          cache-binary: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build and Push Images
+        run: |
+          task build:img:all --verbose
+        env:
+          FIPS: 'true'
+          SIGNING_IDENTITY: https://github.com/${{ github.workflow_ref }}
+          SIGNING_ISSUER: https://token.actions.githubusercontent.com
+
+      - name: Verify FIPS compliance
+        run: |
+          task build:img:verify-fips --verbose
+
+      - name: Package and Push Helm Charts
+        run: |
+          task build:helm:all --verbose
+
+      - name: Build and Push OCM Component
+        run: |
+          task build:ocm:all --verbose
+        env:
+          SIGNING_IDENTITY: https://github.com/${{ github.workflow_ref }}
+          SIGNING_ISSUER: https://token.actions.githubusercontent.com

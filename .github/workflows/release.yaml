@@ -6,12 +6,176 @@ on:
       - main
 
 permissions:
-  contents: write # we need this to be able to push tags
-  pull-requests: read
+  contents: read
 
 jobs:
+  # Decides whether this push is a release. It has no environment, so pushes that only carry a
+  # -dev VERSION or an already tagged one finish here without waiting for an approval.
+  check:
+    name: Check version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # read VERSION and the existing tags
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.decide.outputs.release }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-tags: true
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: 3.x
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read and validate VERSION
+        id: version
+        run: |
+          VERSION=$(task version)
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-dev(-[0-9a-f]*)?)?$ ]]; then
+            echo "Invalid version format: $VERSION"
+            exit 1
+          fi
+          echo "New version: $VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether to release
+        id: decide
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ "$VERSION" == *-dev* ]]; then
+            echo "Skipping development version release: ${VERSION}"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          elif git rev-parse "refs/tags/${VERSION}" >/dev/null 2>&1; then
+            echo "Tag ${VERSION} already exists. Skipping release."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Tag ${VERSION} doesn't exist. Proceeding with release."
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   release_tag:
-    uses: openmcp-project/build/.github/workflows/release.lib.yaml@29f21b1f38bf9a8e37e00fcebce30660e9eb1b93 # main
-    with:
-      app_id: ${{ vars.ODG_BOT_APP_ID }}
-      github-environment: automation
+    name: Release version
+    needs: check
+    # A job skipped by its `if` never asks for the environment's approval.
+    if: ${{ needs.check.outputs.release == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the GitHub release; the release bot token creates the tags
+    environment:
+      name: release-automation
+      deployment: false
+    env:
+      version: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-tags: true
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          version: 3.x
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The approval can come much later than the check, e.g. after a second push with the same
+      # VERSION was approved first. Stop before minting a token if the tag exists by now.
+      - name: Check that the tag is still free
+        run: |
+          if git rev-parse "refs/tags/${version}" >/dev/null 2>&1; then
+            echo "Tag ${version} was created after the check ran. Nothing to release."
+            exit 1
+          fi
+
+      # Only odg-bot-release may create the release tags. Its token is created only when a
+      # release is due, and only for creating the tags.
+      - name: Get release bot token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write # create the release tags
+
+      # The tags are created through the REST API (annotated tag object, then the
+      # refs/tags/<tag> reference). gh reads the token from GH_TOKEN; git never gets it.
+      - name: Create Git tags
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          SHA="$(git rev-parse HEAD)"
+          TAGGER_NAME="$(git log -1 --pretty=format:'%an')"
+          TAGGER_EMAIL="$(git log -1 --pretty=format:'%ae')"
+          echo "Tagging ${SHA} as ${TAGGER_NAME} <${TAGGER_EMAIL}>"
+
+          create_tag() {
+            local tag_object
+            tag_object="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags" \
+              -f tag="$1" \
+              -f message="Release ${version}" \
+              -f object="${SHA}" \
+              -f type=commit \
+              -f "tagger[name]=${TAGGER_NAME}" \
+              -f "tagger[email]=${TAGGER_EMAIL}" \
+              --jq .sha)"
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/$1" \
+              -f sha="${tag_object}" \
+              --silent
+          }
+
+          create_tag "${version}"
+
+          NESTED_GO_MODULES="$(task release:list-nested-modules)"
+
+          for MODULE in $NESTED_GO_MODULES; do
+            create_tag "${MODULE}/${version}"
+          done
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ env.version }}
+          name: Release ${{ env.version }}
+          generate_release_notes: true
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dev_version_pr:
+    name: Dev version PR
+    needs: release_tag
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-dev-version-pr.yaml
+    # The called job reads these from its "pull-requests" environment, but the caller still has
+    # to pass them. Passing them by name instead of `secrets: inherit` hands over only these two.
+    secrets:
+      PR_BOT_CLIENT_ID: ${{ secrets.PR_BOT_CLIENT_ID }}
+      PR_BOT_PRIVATE_KEY: ${{ secrets.PR_BOT_PRIVATE_KEY }}
