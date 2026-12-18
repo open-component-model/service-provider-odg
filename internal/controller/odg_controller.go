@@ -382,7 +382,7 @@ func createOciRepository(name, chartURL, secretName, chartVersion, namespace str
 			Labels:    map[string]string{managedByLabel: managedByLabelValue},
 		},
 		Spec: sourcev1.OCIRepositorySpec{
-			Interval:  metav1.Duration{Duration: time.Minute},
+			Interval:  &metav1.Duration{Duration: time.Minute},
 			URL:       chartURL,
 			SecretRef: secretRef,
 			Reference: &sourcev1.OCIRepositoryRef{
