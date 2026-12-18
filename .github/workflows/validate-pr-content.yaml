@@ -11,4 +11,4 @@ permissions:
 
 jobs:
   validate_pr_content:
-    uses: openmcp-project/build/.github/workflows/validate-pr-content.lib.yaml@790002c1e81bedc1fc4cac22aaed7a494b40e12f # main
+    uses: openmcp-project/build/.github/workflows/validate-pr-content.lib.yaml@ef28c174b11da265ce7938b0576bf1f143a56fd3 # main
