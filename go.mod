@@ -1,6 +1,6 @@
 module github.com/open-component-model/service-provider-odg
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/fluxcd/helm-controller/api v1.6.5
