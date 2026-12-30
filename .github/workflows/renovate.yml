@@ -113,6 +113,8 @@ jobs:
         with:
           client-id: ${{ vars.RENOVATE_BOT_CLIENT_ID }}
           repositories: ${{ github.event.repository.name }}
+          # Read GitHub Dependabot alerts for security updates.
+          permission-vulnerability-alerts: read
           # Push update branches and create the commits through the API, so GitHub signs them.
           permission-contents: write
           # Maintain the dependency dashboard issue.
